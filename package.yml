@@ -1,0 +1,139 @@
+name: mtr
+title: mtr
+summary: Traces the route to a host and keeps measuring packet loss and latency for every hop, as a live display or a text, JSON, CSV or XML report.
+homepage: https://github.com/traviscross/mtr
+# BSD-3-Clause: portability/queue.h. LGPL-2.0-only: portability/error.c, which
+# is compiled into the Alpine build because musl has no error().
+license: GPL-2.0-only AND BSD-3-Clause AND LGPL-2.0-only
+# The GPL requires the source of the compiled programs to be available.
+source-release: true
+upstream:
+  source: github-tag
+  repository: traviscross/mtr
+  # Release tags look like v0.97.
+  tag-pattern: '^v(\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: semver
+  version: "0.97"
+  # The tarballs on bitwizard.nl have no checksums or signatures and the tags
+  # are not signed, so the build clones the tag and checks that it is this
+  # commit.
+  git:
+    url: https://github.com/traviscross/mtr.git
+    tag: v{version}
+    commit: 46bad4f9bc0428f4790c77a901ee50e69c4ac436
+image:
+  entrypoint: [mtr]
+  cmd: [--help]
+test:
+  - |
+    mtr --version > version.txt
+    if [ "$(cat version.txt)" != "mtr $VERSION" ]; then
+      echo "expected 'mtr $VERSION', got:" >&2
+      cat version.txt >&2
+      exit 1
+    fi
+    mtr --help > help.txt
+    grep -Fq -- '-j, --json' help.txt || { cat help.txt >&2; echo "--help does not list -j, --json" >&2; exit 1; }
+    # The tests run as an ordinary user, and neither program has a setuid or
+    # setgid bit: every probe in them goes through sockets that user can open.
+    if [ "$(id -u)" = 0 ]; then echo "the tests must not run as root" >&2; exit 1; fi
+    for name in mtr mtr-packet; do
+      bin="$(command -v "$name")"
+      if [ "$bin" != "/usr/local/bin/$name" ] || [ -u "$bin" ] || [ -g "$bin" ]; then
+        echo "expected /usr/local/bin/$name without setuid or setgid bits, got $(ls -l "$bin" 2>&1)" >&2
+        exit 1
+      fi
+    done
+    # mtr-packet sends the probes; mtr talks to it over a pipe.
+    printf '1 check-support feature version\n2 send-probe ip-4 127.0.0.1\n' | mtr-packet > packet.txt
+    grep -Fqx "1 feature-support support $VERSION" packet.txt || { cat packet.txt >&2; exit 1; }
+    grep -Eqx '2 reply ip-4 127\.0\.0\.1 round-trip-time [0-9]+' packet.txt || { cat packet.txt >&2; exit 1; }
+  - |
+    # The first hop to a loopback address is the destination itself.
+    mtr -n -r -c 2 -G 1 127.0.0.1 > report.txt 2> report.err || { cat report.txt report.err >&2; exit 1; }
+    if [ -s report.err ]; then cat report.err >&2; exit 1; fi
+    if [ "$(wc -l < report.txt)" -ne 3 ] \
+      || ! sed -n 1p report.txt | grep -q '^Start: ' \
+      || ! sed -n 2p report.txt | grep -Eq '^HOST: .* Loss% +Snt +Last +Avg +Best +Wrst +StDev$' \
+      || ! sed -n 3p report.txt | grep -Eq '^ +1\.\|-- 127\.0\.0\.1 +0\.00% +2( +[0-9]+\.[0-9]){5}$'; then
+      cat report.txt >&2
+      echo "expected one hop, 127.0.0.1, with 2 probes and no loss" >&2
+      exit 1
+    fi
+    # Without raw sockets a TCP trace still reports the destination. Nothing
+    # listens on port 1, and the refused connection counts as an answer.
+    mtr -n -r -T -P 1 -c 2 -G 1 127.0.0.1 > tcp.txt 2>&1 || { cat tcp.txt >&2; exit 1; }
+    grep -Eq '^ +1\.\|-- 127\.0\.0\.1 +0\.00% +2 ' tcp.txt || { cat tcp.txt >&2; exit 1; }
+    # ::1 is missing when the container's loopback has no IPv6.
+    if grep -q '^00000000000000000000000000000001 ' /proc/net/if_inet6 2> /dev/null; then
+      mtr -6 -n -r -c 2 -G 1 ::1 > ipv6.txt 2>&1 || { cat ipv6.txt >&2; exit 1; }
+      grep -Eq '^ +1\.\|-- ::1 +0\.00% +2 ' ipv6.txt || { cat ipv6.txt >&2; exit 1; }
+    else
+      echo "no ::1 in this container, IPv6 not tested" >&2
+    fi
+  - |
+    mtr -n -j -c 2 -G 1 127.0.0.1 > report.json || { cat report.json >&2; exit 1; }
+    for line in '"dst": "127.0.0.1",' '"tests": 2,' '"count": 1,' '"host": "127.0.0.1",' '"Loss%": 0.0,' '"Snt": 2,'; do
+      sed 's/^ *//' report.json | grep -Fqx "$line" || { cat report.json >&2; echo "no line $line" >&2; exit 1; }
+    done
+    mtr -n -x -c 2 -G 1 127.0.0.1 > report.xml || { cat report.xml >&2; exit 1; }
+    for text in 'DST="127.0.0.1"' '<HUB COUNT="1" HOST="127.0.0.1" ADDR="127.0.0.1">' '<Loss>0.00%</Loss>' '<Snt>2</Snt>' '</MTR>'; do
+      grep -Fq "$text" report.xml || { cat report.xml >&2; echo "no $text" >&2; exit 1; }
+    done
+    # Hosts from a file, with comments and an empty line. Each host gets its
+    # own header and hop lines; the time and the five latencies are masked.
+    printf '# loopback\n127.0.0.1\n\n  127.0.0.2 # second\n' > hosts.txt
+    mtr -n -C -c 1 -G 1 -F hosts.txt > report.csv || { cat report.csv >&2; exit 1; }
+    for host in 127.0.0.1 127.0.0.2; do
+      echo 'Mtr_Version,Start_Time,Status,Host,Hop,Ip,Loss%,Snt,,Last,Avg,Best,Wrst,StDev'
+      echo "MTR.$VERSION,TIME,OK,$host,1,$host,0.00,1,,LATENCIES"
+    done > expected.csv
+    sed -E 's/^(MTR[^,]*),[0-9]+,/\1,TIME,/; s/(,[0-9]+\.[0-9][0-9]){5}$/,LATENCIES/' report.csv > masked.csv
+    if ! cmp -s expected.csv masked.csv; then
+      cat report.csv >&2
+      diff expected.csv masked.csv >&2 || true
+      exit 1
+    fi
+  - |
+    # The live display quits when standard input ends, after drawing its first
+    # screen. The Braille chart needs wide-character ncurses and a UTF-8
+    # locale: the last character of its scale is U+28FF.
+    TERM=xterm mtr -n --displaymode 3 --scale fast 127.0.0.1 < /dev/null > screen.txt 2> screen.err \
+      || { cat screen.err >&2; exit 1; }
+    if [ -s screen.err ]; then cat screen.err >&2; exit 1; fi
+    grep -Fq "[v$VERSION]" screen.txt || { od -c screen.txt >&2; echo "no title with the version" >&2; exit 1; }
+    grep -Fq "$(printf '\342\243\277')" screen.txt || { od -c screen.txt >&2; echo "no Braille characters" >&2; exit 1; }
+examples:
+  - title: Show the route to a host in the live display
+    command: docker run --rm -it ghcr.io/randomcontainers/mtr example.org
+  - title: Send 20 probes to each hop and print a report with full host names
+    command: docker run --rm ghcr.io/randomcontainers/mtr --report-wide -c 20 example.org
+  - title: Write the report as JSON, with addresses only
+    command: docker run --rm ghcr.io/randomcontainers/mtr -n --json example.org > report.json
+  - title: Trace with TCP connections to port 443, which needs raw sockets
+    command: docker run --rm --user 0 --cap-add NET_RAW ghcr.io/randomcontainers/mtr -r -T -P 443 example.org
+  - title: Look up the addresses of a host with dig from the default image
+    command: docker run --rm --entrypoint dig ghcr.io/randomcontainers/mtr +short example.org A example.org AAAA
+combos:
+  - with: [dig, fping]
+    default: true
+    base: mtr
+    summary: mtr with dig and fping, for finding out whether a network problem is name resolution, a host that does not answer or a hop on the way.
+    test:
+      - |
+        # fping finds the hosts that answer and mtr traces them.
+        fping -a 127.0.0.1 127.0.0.3 > alive.txt || { cat alive.txt >&2; exit 1; }
+        sort alive.txt > targets.txt
+        mtr -n -C -c 1 -G 1 -F targets.txt > targets.csv || { cat targets.csv >&2; exit 1; }
+        awk -F, '$3 == "OK" { print $4, $5, $6, $7 }' targets.csv > traced.txt
+        printf '%s 1 %s 0.00\n' 127.0.0.1 127.0.0.1 127.0.0.3 127.0.0.3 > expected.txt
+        if ! cmp -s expected.txt traced.txt; then
+          cat targets.txt targets.csv >&2
+          diff expected.txt traced.txt >&2 || true
+          exit 1
+        fi
+        # Nothing answers DNS on this port, which dig reports with status 9.
+        rc=0
+        dig -p 5399 +tries=1 +time=1 @127.0.0.1 example.org > dig.txt 2>&1 || rc=$?
+        if [ "$rc" != 9 ]; then cat dig.txt >&2; echo "dig exited with $rc, expected 9" >&2; exit 1; fi
