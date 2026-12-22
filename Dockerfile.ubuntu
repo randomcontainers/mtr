@@ -1,0 +1,115 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=ubuntu:26.04
+
+FROM ${BASE_IMAGE} AS build
+ARG DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# The base image's own packages are recorded first so they can be left out of
+# runtime-deps; every image built from this list starts from the same base.
+RUN dpkg-query -W -f '${Package}\n' | LC_ALL=C sort -u > /tmp/base-packages; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      autoconf \
+      automake \
+      build-essential \
+      ca-certificates \
+      git \
+      libcap-dev \
+      libjansson-dev \
+      libncurses-dev \
+      pkgconf; \
+    rm -rf /var/lib/apt/lists/*
+
+# mtr has no GitHub releases, its tarballs come without a checksum or
+# signature, and its tags are not signed, so the release tag is cloned and must
+# point to the commit pinned in package.yml.
+ARG VERSION
+ARG SOURCE_COMMIT
+RUN printf '%s\n' "${VERSION}" | grep -Eqx '[0-9]+\.[0-9]+' \
+      || { echo "unexpected VERSION: ${VERSION}" >&2; exit 1; }; \
+    printf '%s\n' "${SOURCE_COMMIT}" | grep -Eqx '[0-9a-f]{40}' \
+      || { echo "SOURCE_COMMIT must be a full commit id" >&2; exit 1; }; \
+    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "v${VERSION}" \
+      https://github.com/traviscross/mtr.git /src/mtr; \
+    test "$(git -C /src/mtr rev-parse HEAD)" = "${SOURCE_COMMIT}" \
+      || { echo "tag v${VERSION} is not commit ${SOURCE_COMMIT}" >&2; exit 1; }; \
+    test "$(cat /src/mtr/.tarball-version)" = "${VERSION}" \
+      || { echo ".tarball-version is not ${VERSION}" >&2; exit 1; }
+
+# configure leaves out what it does not find, so config.h must have libcap,
+# which mtr-packet drops its capabilities with, and linux/errqueue.h, without
+# which it needs raw sockets and does not run as an ordinary user. The two
+# programs are copied by hand: "make install" would give mtr-packet the
+# cap_net_raw file capability or the setuid bit.
+ARG JOBS
+WORKDIR /src/mtr
+RUN ./bootstrap.sh; \
+    ./configure --prefix=/usr/local --without-gtk; \
+    for d in HAVE_LIBCAP HAVE_LINUX_ERRQUEUE_H; do \
+      grep -Eqx "#define $d 1" config.h || { echo "config.h does not define $d" >&2; exit 1; }; \
+    done; \
+    make -j"${JOBS:-$(nproc)}" mtr mtr-packet; \
+    install -D -m 0755 -t /out/usr/local/bin mtr mtr-packet; \
+    strip --strip-unneeded /out/usr/local/bin/mtr /out/usr/local/bin/mtr-packet
+
+ARG BASE_IMAGE
+# mtr -vv lists the optional features. BSDCOPYING covers portability/queue.h,
+# and AUTHORS names the authors that COPYING, the GPL text, does not.
+# runtime-deps lists the packages that own the libraries mtr and mtr-packet
+# load, minus the base image's packages, plus the packages in
+# runtime-deps.ubuntu.
+RUN --mount=type=bind,source=runtime-deps.ubuntu,target=/tmp/runtime-deps.extra \
+    /out/usr/local/bin/mtr -vv > /tmp/mtr-version; \
+    { \
+      echo "mtr ${VERSION}"; \
+      printf '  %-8s yes\n' ipv6 curses cursesw braille json ipinfo; \
+      printf '  %-8s no\n' gtk; \
+    } > /tmp/expected-version; \
+    while IFS= read -r line; do \
+      grep -Fqx -- "$line" /tmp/mtr-version \
+        || { cat /tmp/mtr-version >&2; echo "mtr -vv does not print '$line'" >&2; exit 1; }; \
+    done < /tmp/expected-version; \
+    meta=/out/usr/local/share/randomcontainers/mtr; \
+    mkdir -p "$meta/licenses"; \
+    grep -Fq 'Version 2, June 1991' COPYING \
+      || { echo 'COPYING is no longer version 2 of the GPL; recheck the license' >&2; exit 1; }; \
+    cp COPYING BSDCOPYING AUTHORS "$meta/licenses/"; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://github.com/traviscross/mtr.git@${SOURCE_COMMIT}" \
+      "https://github.com/traviscross/mtr/tree/${SOURCE_COMMIT}" \
+      "https://github.com/randomcontainers/mtr/releases/tag/v${VERSION}" \
+      > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "compiler: $(cc --version | head -n 1)"; \
+      echo "commit: ${SOURCE_COMMIT}"; \
+      sed -n 's/^  \$ \(\.\/configure .*\)/\1/p' config.log; \
+      cat /tmp/mtr-version; \
+    } > "$meta/buildinfo"; \
+    for bin in mtr mtr-packet; do ldd "/out/usr/local/bin/$bin"; done > /tmp/ldd; \
+    if grep 'not found' /tmp/ldd; then exit 1; fi; \
+    awk '$2 == "=>" && $3 ~ /^\// { print $3 }' /tmp/ldd | LC_ALL=C sort -u > /tmp/libs; \
+    grep -q '/libcap\.so\.' /tmp/libs; \
+    while read -r lib; do \
+      real="$(readlink -f "$lib")"; \
+      dpkg-query --search "*${real#/usr}"; \
+    done < /tmp/libs | cut -d: -f1 | LC_ALL=C sort -u | LC_ALL=C comm -23 - /tmp/base-packages > /tmp/elf-deps; \
+    LC_ALL=C sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+ARG DEBIAN_FRONTEND=noninteractive
+RUN --mount=type=bind,from=build,source=/out/usr/local/share/randomcontainers/mtr/runtime-deps,target=/tmp/runtime-deps \
+    set -eu; \
+    apt-get update; \
+    xargs apt-get install -y --no-install-recommends ca-certificates tini tzdata < /tmp/runtime-deps; \
+    rm -rf /var/lib/apt/lists/*; \
+    install -d -m 1777 /work /cache
+COPY --link --from=build /out/usr/local/ /usr/local/
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "mtr"]
+CMD ["--help"]
